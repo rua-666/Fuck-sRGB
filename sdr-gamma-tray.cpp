@@ -1,4 +1,6 @@
 #include "edge-gamma-core.h"
+#include "autostart.h"
+#include "overlay-mode.h"
 
 constexpr wchar_t title[] = L"Fuck sRGB";
 constexpr wchar_t windowClass[] = L"Codex.SdrGamma.Tray.1";
@@ -8,6 +10,16 @@ constexpr UINT doneMessage = WM_APP + 2;
 constexpr UINT firstMode = 100;
 constexpr UINT exitCommand = 110;
 constexpr UINT iconResource = 101;
+constexpr UINT tickMilliseconds = 1500;
+constexpr ULONGLONG settleRetry = 5000;
+constexpr ULONGLONG successGuard = 1000;
+constexpr unsigned settlePolls = 2;
+constexpr unsigned automaticFailures = 2;
+constexpr UINT autostartCommand = 111;
+constexpr UINT fastTimer = 2;
+constexpr UINT fastInterval = 40;
+constexpr unsigned fastSettled = 2;
+constexpr unsigned fastLimit = 50;
 constexpr const wchar_t* modes[] = {
     L"Native", L"Gamma2.2", L"Gamma2.4", L"Linear"
 };
@@ -27,6 +39,32 @@ std::wstring errorText(Failure failure) {
     wchar_t code[32];
     swprintf_s(code, L"\nError code 0x%08lX", failure.code);
     return std::wstring(failure.operation) + code;
+}
+
+// The chosen mode survives a restart, so turning HDR back on restores it without the
+// user having to pick it again.
+Mode loadDesired() noexcept {
+    HKEY key{};
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Fuck-sRGB", 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+        return Mode::Srgb;
+    DWORD value = 0, type = 0, size = sizeof(value);
+    const LONG status = RegQueryValueExW(key, L"Mode", nullptr, &type,
+                                         reinterpret_cast<BYTE*>(&value), &size);
+    RegCloseKey(key);
+    if (status != ERROR_SUCCESS || type != REG_DWORD || size != sizeof(value) ||
+        value >= selectableCount)
+        return Mode::Srgb;
+    return static_cast<Mode>(value);
+}
+
+void saveDesired(Mode mode) noexcept {
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Fuck-sRGB", 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        return;
+    const DWORD value = index(mode);
+    RegSetValueExW(key, L"Mode", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
 }
 
 class Tray {
@@ -53,11 +91,13 @@ public:
             !ChangeWindowMessageFilterEx(hwnd_, taskbarCreated_, MSGFLT_ALLOW, nullptr))
             fail(L"Connect to the Windows taskbar");
         hdr_ = detectHdr();
+        settled_ = hdr_;
         if (!refresh() && hdr_ == HdrState::Active)
             MessageBoxW(nullptr, error_.c_str(), title, MB_OK | MB_ICONWARNING);
         if (!addIcon()) fail(L"Add tray icon");
-        if (!SetTimer(hwnd_, 1, 2000, nullptr)) fail(L"Start display monitoring");
-        startWork(current_.mode, false);
+        autostart_.adopt();
+        if (!SetTimer(hwnd_, 1, tickMilliseconds, nullptr)) fail(L"Start display monitoring");
+        startWork(current_.mode, false, false);
 
         MSG msg{};
         int status;
@@ -83,8 +123,21 @@ private:
     Current current_{};
     Current result_{};
     HdrState hdr_ = HdrState::Unavailable;
+    HdrState settled_ = HdrState::Unavailable;
+    Mode desired_ = loadDesired();
+    OverlayMode overlay_;
+    Autostart autostart_;
+    HdrState fastPrev_ = HdrState::Unavailable;
+    unsigned fastPolls_ = 0;
+    unsigned fastTicks_ = 0;
     bool busy_ = false;
     bool switching_ = false;
+    bool exiting_ = false;
+    bool reverted_ = false;
+    bool endingSession_ = false;
+    unsigned failures_ = 0;
+    unsigned settlePolls_ = 0;
+    ULONGLONG retryAfter_ = 0;
     EdgeSyncStatus edgeStatus_{};
     EdgeSyncStatus edgeResult_{};
     bool edgeError_ = false, edgeResultError_ = false;
@@ -112,12 +165,13 @@ private:
 
     void tooltip(NOTIFYICONDATAW& info) const {
         const wchar_t* status = L"Checking DWM";
-        if (hdr_ == HdrState::Inactive) status = L"HDR inactive";
-        else if (hdr_ == HdrState::Unavailable) status = L"HDR status unavailable";
+        if (hdr_ == HdrState::Unavailable) status = L"HDR status unavailable";
+        else if (hdr_ == HdrState::Inactive) status = desired_ == Mode::Srgb ? L"HDR inactive" : L"HDR off · gamma held";
         else if (switching_) status = L"Applying gamma";
-        else if (!error_.empty()) status = L"DWM verification failed";
+        else if (!error_.empty()) status = failures_ >= automaticFailures ? L"Gamma change failed" : L"DWM verification failed";
         else if (index(current_.mode) < selectableCount) status = modes[index(current_.mode)];
         else if (current_.mode == Mode::LegacyGamma26) status = L"Legacy gamma active";
+        else status = L"Unsupported DWM build";
         const wchar_t* edge = L"";
         if (hdr_ == HdrState::Active) {
             if (edgeError_ || edgeStatus_.skipped) edge = L" | Edge sync incomplete";
@@ -145,10 +199,20 @@ private:
         Shell_NotifyIconW(NIM_MODIFY, &info);
     }
 
+    // A display change makes HDR detection flap for a moment, so the state that drives
+    // the shaders only follows a reading that stayed stable over several polls.
     void refreshHdr() {
         const auto state = detectHdr();
-        if (hdr_ == state) return;
-        hdr_ = state;
+        if (hdr_ != state) {
+            hdr_ = state;
+            settlePolls_ = 0;
+            updateTooltip();
+            return;
+        }
+        if (settled_ == state) return;
+        if (++settlePolls_ < settlePolls) return;
+        settlePolls_ = 0;
+        settled_ = state;
         updateTooltip();
     }
 
@@ -168,24 +232,35 @@ private:
         return error_.empty();
     }
 
+    Mode target() const {
+        if (settled_ == HdrState::Inactive) return Mode::Srgb;
+        if (settled_ == HdrState::Active) return desired_;
+        return current_.mode;
+    }
+
     void menu(POINT where) {
         refreshHdr();
-        const bool active = hdr_ == HdrState::Active;
-        if (active && !busy_ && current_.mode == Mode::Unknown) { refresh(); updateTooltip(); }
+        const bool usable = !busy_ && current_.mode != Mode::Unknown;
+        if (usable && currentDwm(patcher_.session) != current_.pid) { refresh(); updateTooltip(); }
         HMENU popup = CreatePopupMenu();
         if (!popup) return;
         UINT flags = MF_STRING;
-        if (!active || busy_ || current_.mode == Mode::Unknown) flags |= MF_GRAYED;
+        if (!usable) flags |= MF_GRAYED;
         for (UINT i = 0; i < selectableCount; ++i) AppendMenuW(popup, flags, firstMode + i, modes[i]);
-        if (active && index(current_.mode) < selectableCount) {
+        if (index(desired_) < selectableCount)
             CheckMenuRadioItem(popup, firstMode, firstMode + selectableCount - 1,
-                              firstMode + index(current_.mode), MF_BYCOMMAND);
-        }
-        if (active && (busy_ || !error_.empty() || current_.mode == Mode::LegacyGamma26)) {
+                               firstMode + index(desired_), MF_BYCOMMAND);
+        if (hdr_ == HdrState::Inactive && desired_ != Mode::Srgb) {
+            AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, L"HDR is off: the choice is applied when HDR returns");
+        } else if (!error_.empty() || failures_ >= automaticFailures) {
             AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, busy_ ? L"Updating..." :
-                        !error_.empty() ? L"DWM verification failed" : L"Select a mode to replace legacy gamma");
+                        !error_.empty() ? error_.c_str() : L"Automatic retry paused");
         }
+        AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(popup, MF_STRING | (autostart_.enabled() ? MF_CHECKED : 0),
+                    autostartCommand, L"Start with Windows");
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(popup, MF_STRING, exitCommand, L"Exit");
         SetForegroundWindow(hwnd_);
@@ -196,7 +271,7 @@ private:
         if (command) PostMessageW(hwnd_, WM_COMMAND, command, 0);
     }
 
-    void startWork(Mode mode, bool changeDwm) {
+    void startWork(Mode mode, bool changeDwm, bool automatic) {
         if (busy_) return;
         const auto before = current_;
         busy_ = true;
@@ -204,17 +279,24 @@ private:
         workerError_.clear();
         if (changeDwm) updateTooltip();
         try {
-            worker_ = std::thread([this, mode, before, changeDwm] {
+            worker_ = std::thread([this, mode, before, changeDwm, automatic] {
                 result_ = before;
                 edgeResult_ = {};
                 edgeResultError_ = false;
-                if (changeDwm && detectHdr() == HdrState::Active) {
+                if (changeDwm) {
+                    // Refuse to add gamma where no HDR composition exists.
+                    const Mode requested = mode != Mode::Srgb && detectHdr() != HdrState::Active
+                                         ? Mode::Srgb : mode;
                     try {
-                        result_ = patcher_.set(mode);
+                        if (requested == Mode::Srgb) overlay_.restore();
+                        else overlay_.ensureDisabled();
+                        result_ = patcher_.set(requested);
                     } catch (const Failure& error) {
                         workerError_ = errorText(error);
+                        if (requested != Mode::Srgb) overlay_.restore();
                     } catch (...) {
                         workerError_ = L"Could not apply the gamma mode.";
+                        if (requested != Mode::Srgb) overlay_.restore();
                     }
                 }
                 if (workerError_.empty()) {
@@ -225,6 +307,7 @@ private:
                     }
                 }
                 PostMessageW(hwnd_, doneMessage, 0, 0);
+                (void)automatic;
             });
         } catch (...) {
             busy_ = switching_ = false;
@@ -233,10 +316,120 @@ private:
         }
     }
 
+    void toggleAutostart() {
+        const bool wanted = !autostart_.enabled();
+        if (!(wanted ? autostart_.enable() : autostart_.disable()))
+            MessageBoxW(nullptr, L"Windows did not accept the logon task.", title,
+                        MB_OK | MB_ICONWARNING);
+    }
+
     void select(Mode mode) {
+        if (index(mode) >= selectableCount) return;
         refreshHdr();
-        if (hdr_ != HdrState::Active || mode == current_.mode || current_.mode == Mode::Unknown) return;
-        startWork(mode, true);
+        desired_ = mode;
+        saveDesired(mode);
+        failures_ = 0;
+        retryAfter_ = 0;
+        updateTooltip();
+        if (current_.mode == Mode::Unknown) refresh();
+        if (settled_ != HdrState::Active || mode == current_.mode) return;
+        startWork(mode, true, false);
+    }
+
+    // Every exit path has to leave the native shaders behind: DWM keeps the replaced
+    // ones for the rest of the session, and with HDR off they are plainly wrong.
+    void revertForExit() noexcept {
+        if (endingSession_ || reverted_) return;
+        reverted_ = true;
+        Current state{};
+        try {
+            state = patcher_.inspect();
+        } catch (...) {
+            overlay_.restore();
+            return;
+        }
+        overlay_.restore();
+        if (index(state.mode) >= selectableCount || state.mode == Mode::Srgb) return;
+        try {
+            patcher_.set(Mode::Srgb);
+        } catch (const Failure& error) {
+            MessageBoxW(nullptr, (L"Native gamma was not restored.\n" + errorText(error)).c_str(),
+                        title, MB_OK | MB_ICONWARNING);
+        } catch (...) {
+        }
+    }
+
+    void requestExit() {
+        if (busy_ && worker_.joinable()) {
+            worker_.join();
+            busy_ = switching_ = false;
+        }
+        exiting_ = true;
+        revertForExit();
+        DestroyWindow(hwnd_);
+    }
+
+    void evaluate() {
+        if (exiting_ || busy_) return;
+        if (currentDwm(patcher_.session) != current_.pid) { refresh(); updateTooltip(); }
+        if (current_.mode == Mode::Srgb && overlay_.active()) overlay_.restore();
+        if (index(current_.mode) >= selectableCount) {
+            startWork(current_.mode, false, false);
+            return;
+        }
+        const Mode want = target();
+        if (want == current_.mode) {
+            startWork(current_.mode, false, false);
+            return;
+        }
+        if (failures_ >= automaticFailures || GetTickCount64() < retryAfter_) return;
+        startWork(want, true, true);
+    }
+
+    void tick() {
+        refreshHdr();
+        evaluate();
+    }
+
+    // An HDR switch already blanks the display while the new mode is applied. Watching the
+    // reading at 40 ms after the display change lets the DWM restart the new gamma needs
+    // happen while the display is still switching, instead of as a second visible flash up
+    // to two seconds later.
+    void beginSettle() {
+        fastPrev_ = HdrState::Unavailable;
+        fastPolls_ = 0;
+        fastTicks_ = 0;
+        SetTimer(hwnd_, fastTimer, fastInterval, nullptr);
+        fastStep();
+    }
+
+    void endSettle() {
+        KillTimer(hwnd_, fastTimer);
+    }
+
+    void fastStep() {
+        if (exiting_) {
+            endSettle();
+            return;
+        }
+        const auto state = detectHdr();
+        ++fastTicks_;
+        if (state != HdrState::Unavailable && state != fastPrev_) {
+            fastPrev_ = state;
+            fastPolls_ = 1;
+        } else if (state != HdrState::Unavailable) {
+            ++fastPolls_;
+        }
+        if (fastTicks_ < fastLimit && (state == HdrState::Unavailable || fastPolls_ < fastSettled))
+            return;
+        endSettle();
+        if (state == HdrState::Unavailable) return;
+        const bool changed = state != settled_;
+        hdr_ = state;
+        settled_ = state;
+        settlePolls_ = 0;
+        updateTooltip();
+        if (changed) evaluate();
     }
 
     LRESULT onMessage(UINT message, WPARAM wp, LPARAM lp) {
@@ -255,44 +448,58 @@ private:
             const auto command = LOWORD(wp);
             if (command >= firstMode && command < firstMode + selectableCount)
                 select(static_cast<Mode>(command - firstMode));
+            else if (command == autostartCommand)
+                toggleAutostart();
             else if (command == exitCommand)
-                DestroyWindow(hwnd_);
+                requestExit();
             return 0;
         }
-        case doneMessage:
+        case doneMessage: {
             if (!worker_.joinable()) return 0;
             worker_.join();
+            const bool changed = switching_;
             busy_ = switching_ = false;
             edgeStatus_ = edgeResult_;
             edgeError_ = edgeResultError_;
             if (workerError_.empty()) {
-                current_ = result_;
-                if (current_.mode != Mode::Unknown) error_.clear();
+                if (changed) {
+                    current_ = result_;
+                    if (current_.mode != Mode::Unknown) error_.clear();
+                    retryAfter_ = GetTickCount64() + successGuard;
+                }
+                failures_ = 0;
                 updateTooltip();
             } else {
+                if (changed) ++failures_;
+                retryAfter_ = GetTickCount64() + settleRetry * 3;
                 refresh();
                 updateTooltip();
-                MessageBoxW(nullptr, workerError_.c_str(), title, MB_OK | MB_ICONERROR);
+                if (!changed || failures_ == 1) {
+                    if (!changed) ; // Edge-only work failing stays silent
+                    else MessageBoxW(nullptr, workerError_.c_str(), title, MB_OK | MB_ICONERROR);
+                }
             }
             return 0;
+        }
         case WM_TIMER:
-            refreshHdr();
-            if (!busy_) {
-                if (currentDwm(patcher_.session) != current_.pid) {
-                    refresh();
-                    updateTooltip();
-                }
-                startWork(current_.mode, false);
-            }
+            if (wp == fastTimer) fastStep();
+            else tick();
             return 0;
         case WM_DISPLAYCHANGE:
-            refreshHdr();
+            beginSettle();
+            return 0;
+        case WM_QUERYENDSESSION:
+            endingSession_ = true;
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wp) endingSession_ = true;
             return 0;
         case WM_CLOSE:
-            DestroyWindow(hwnd_);
+            requestExit();
             return 0;
         case WM_DESTROY: {
             KillTimer(hwnd_, 1);
+            revertForExit();
             auto info = data();
             Shell_NotifyIconW(NIM_DELETE, &info);
             PostQuitMessage(0);
@@ -319,7 +526,3 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     return 1;
 }
-
-
-
-

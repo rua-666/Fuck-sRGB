@@ -413,8 +413,17 @@ inline bool anyActiveDisplayHdr() {
         DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 info{};
         info.header={DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2,sizeof(info),target.adapterId,target.id};
         error=DisplayConfigGetDeviceInfo(&info.header);
+        if (!error) {
+            if (info.activeColorMode==DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR) return true;
+            continue;
+        }
+        // Builds that do not answer the advanced color mode query fall back to the
+        // older state, which reports wide color and HDR as one flag.
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO legacy{};
+        legacy.header={DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,sizeof(legacy),target.adapterId,target.id};
+        error=DisplayConfigGetDeviceInfo(&legacy.header);
         if (error) fail(L"Read display HDR status",error);
-        if (info.activeColorMode==DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR) return true;
+        if (legacy.advancedColorEnabled) return true;
     }
     return false;
 }
