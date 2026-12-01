@@ -10,7 +10,7 @@ For a viewer expecting a pure 2.2 or 2.4 response, the sRGB curve maps dark nonz
 
 ## Using the tray
 
-Download the executable from GitHub Releases and run it. The program requests administrator access to inspect and patch the Desktop Window Manager (DWM). Right-click its tray icon to choose a mode. The menu also has a **Start with Windows** item that registers a logon task.
+Download the executable from GitHub Releases and run it. The program requests administrator access to inspect and patch the Desktop Window Manager (DWM). Right-click its tray icon to choose a mode. The menu also has a **Disable overlay planes** item and a **Start with Windows** item that registers a logon task.
 
 | Mode | Behavior on supported paths |
 | --- | --- |
@@ -22,6 +22,8 @@ Download the executable from GitHub Releases and run it. The program requests ad
 
 The curve is only applied while at least one active display is in HDR mode. This allows mixed HDR and SDR desktop configurations, such as an HDR external monitor with an SDR laptop panel. The choice is stored per user, so it survives a restart; while every active display is in SDR the selection is kept but the native shaders stay in place, and it comes back when HDR returns. A mode change restarts DWM and can briefly blank the screen. Choosing **Native** or **Exit** restores the original shaders before the tray closes, and the tray skips that revert when Windows is shutting down.
 
+Overlay planes stay in use unless **Disable overlay planes** is checked. Windows promotes eligible windows to hardware overlay planes to save power and memory bandwidth; a promoted window bypasses the patched shader, so with the item unchecked such a window keeps the native sRGB curve and flashes when focus moves between it and a composed window. The item is off by default, so the overlay planes, the lower power draw and that focus flash come together. Changing the item while a non-native mode is applied restarts DWM once, because DWM reads the setting when it starts. The choice is stored per user as `DisableOverlay`.
+
 ### Changes in 1.3.0
 
 - **Window flashes on focus changes.** DWM promotes eligible windows to hardware overlay planes, which are scanned out directly and never run the patched composition shader. A promoted window kept the untouched sRGB curve while composed windows showed the selected gamma, so moving focus between them made a window flash brighter or darker. While a non-native mode is active the tray sets `HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode` to `5`, which keeps every window on the composed path. Any previous value is backed up under `HKCU\Software\Fuck-sRGB` and put back as soon as the shaders return to native, including after a crash.
@@ -32,6 +34,14 @@ The curve is only applied while at least one active display is in HDR mode. This
 
 - **Switching HDR blanked the screen twice.** A mode change needs a DWM restart, so every HDR switch blanks the screen once for the display mode change and again when DWM restarts. The tray used to notice the change on its 2-second poll, so the desktop came back for up to two seconds before the second blank. A display-change notification now starts a 40 ms poll that confirms the new HDR state and restarts DWM at once, which puts the restart inside the blank the display switch already causes. On the test machine the display blank ended at 3.1 s and DWM came back at 3.8 s, instead of a separate blank arriving 2 s later. A restarted DWM needs about 0.8 s before it presents again, so the merged blank is longer than a plain HDR switch.
 - **Start with Windows.** The menu registers the logon task `\Fuck-SRGB` with the highest privileges and an interactive token instead of a Run key, because the executable requires administrator rights and a Run entry would ask for consent at every logon. Starting the tray again after the executable moved updates the task path.
+
+### Changes in 1.3.2
+
+- **Overlay planes are the user's choice again.** 1.3.1 disabled them for as long as a non-native mode was live, which also gave up the power and latency advantage of hardware overlays, and on a laptop that cost is continuous. The behavior is now the menu item **Disable overlay planes**, unchecked by default; the tray only writes `OverlayTestMode` while the item is checked, and still backs up and restores any previous value. Toggling it while a mode is applied restarts DWM so the new setting takes effect.
+
+### Changes in 1.3.3
+
+- **Start with Windows failed silently from a labeled folder.** Windows applies the mandatory integrity label of the executable file when Task Scheduler starts a logon task, so a copy stored in a folder that carries a low label starts at low integrity even though the task asks for the highest privileges. Such a process cannot enable `SeDebugPrivilege` and never patches DWM, and `Shell_NotifyIcon` is refused so no tray icon appears; from the outside the login task simply does nothing. The tray now stops with an explanation when its own token is at low integrity, and turning **Start with Windows** on warns when the executable file carries a low label. Keep the executable in an ordinary folder such as `C:\Program Files\Fuck-sRGB`.
 
 ### Compatibility
 
@@ -70,7 +80,7 @@ Use an x64 MSVC developer command prompt with a recent Windows SDK. Run these co
 
 ```bat
 rc /nologo sdr-gamma.rc
-cl /nologo /std:c++17 /W4 /O2 /utf-8 /EHsc /MT /Fe:Fuck-sRGB-1.3.1.exe sdr-gamma-tray.cpp sdr-gamma.res /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" bcrypt.lib advapi32.lib user32.lib shell32.lib gdi32.lib taskschd.lib ole32.lib oleaut32.lib
+cl /nologo /std:c++17 /W4 /O2 /utf-8 /EHsc /MT /Fe:Fuck-sRGB-1.3.3.exe sdr-gamma-tray.cpp sdr-gamma.res /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" bcrypt.lib advapi32.lib user32.lib shell32.lib gdi32.lib taskschd.lib ole32.lib oleaut32.lib
 ```
 
 The headers `tray-patch-plan.h` and `edge-gamma-plan.h` supply the DWM shader signatures and Edge patch data. The resource script embeds the icon, version metadata and upstream browser patch license notice.

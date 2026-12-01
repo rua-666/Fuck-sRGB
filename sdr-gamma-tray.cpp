@@ -1,6 +1,8 @@
 #include "edge-gamma-core.h"
 #include "autostart.h"
+#include "integrity.h"
 #include "overlay-mode.h"
+#include "trace.h"
 
 constexpr wchar_t title[] = L"Fuck sRGB";
 constexpr wchar_t windowClass[] = L"Codex.SdrGamma.Tray.1";
@@ -16,6 +18,7 @@ constexpr ULONGLONG successGuard = 1000;
 constexpr unsigned settlePolls = 2;
 constexpr unsigned automaticFailures = 2;
 constexpr UINT autostartCommand = 111;
+constexpr UINT overlayCommand = 112;
 constexpr UINT fastTimer = 2;
 constexpr UINT fastInterval = 40;
 constexpr unsigned fastSettled = 2;
@@ -57,6 +60,29 @@ Mode loadDesired() noexcept {
     return static_cast<Mode>(value);
 }
 
+// Overlay planes stay available by default: they save power, so the planes are only
+// given up when the user asks for it.
+bool loadOverlayDisabled() noexcept {
+    HKEY key{};
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Fuck-sRGB", 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+        return false;
+    DWORD value = 0, type = 0, size = sizeof(value);
+    const LONG status = RegQueryValueExW(key, L"DisableOverlay", nullptr, &type,
+                                         reinterpret_cast<BYTE*>(&value), &size);
+    RegCloseKey(key);
+    return status == ERROR_SUCCESS && type == REG_DWORD && size == sizeof(value) && value != 0;
+}
+
+void saveOverlayDisabled(bool disabled) noexcept {
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Fuck-sRGB", 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        return;
+    const DWORD value = disabled ? 1u : 0u;
+    RegSetValueExW(key, L"DisableOverlay", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
+}
+
 void saveDesired(Mode mode) noexcept {
     HKEY key{};
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Fuck-sRGB", 0, nullptr, 0,
@@ -87,16 +113,20 @@ public:
                                 0, 0, 0, 0, nullptr, nullptr, instance, this);
         if (!hwnd_) fail(L"Create tray window");
 
+        // A logon start can reach this code before the taskbar is ready to answer, which is
+        // not a reason to give up: only the taskbar messages are lost, and the icon is added
+        // again by the timer as soon as the shell accepts it.
         if (!ChangeWindowMessageFilterEx(hwnd_, iconMessage, MSGFLT_ALLOW, nullptr) ||
             !ChangeWindowMessageFilterEx(hwnd_, taskbarCreated_, MSGFLT_ALLOW, nullptr))
-            fail(L"Connect to the Windows taskbar");
+            trace(std::wstring(L"message filter not set (") + hexCode(GetLastError()) + L")");
         hdr_ = detectHdr();
         settled_ = hdr_;
         if (!refresh() && hdr_ == HdrState::Active)
             MessageBoxW(nullptr, error_.c_str(), title, MB_OK | MB_ICONWARNING);
-        if (!addIcon()) fail(L"Add tray icon");
+        addIcon();
         autostart_.adopt();
         if (!SetTimer(hwnd_, 1, tickMilliseconds, nullptr)) fail(L"Start display monitoring");
+        trace(L"tray running");
         startWork(current_.mode, false, false);
 
         MSG msg{};
@@ -106,6 +136,7 @@ public:
             DispatchMessageW(&msg);
         }
         if (status < 0) fail(L"Read window messages");
+        trace(L"tray stopped");
         return 0;
     }
 
@@ -125,11 +156,13 @@ private:
     HdrState hdr_ = HdrState::Unavailable;
     HdrState settled_ = HdrState::Unavailable;
     Mode desired_ = loadDesired();
+    bool overlayDisabled_ = loadOverlayDisabled();
     OverlayMode overlay_;
     Autostart autostart_;
     HdrState fastPrev_ = HdrState::Unavailable;
     unsigned fastPolls_ = 0;
     unsigned fastTicks_ = 0;
+    bool iconAdded_ = false;
     bool busy_ = false;
     bool switching_ = false;
     bool exiting_ = false;
@@ -181,18 +214,29 @@ private:
         swprintf_s(info.szTip, L"%ls · %ls%ls", title, status, edge);
     }
 
-    bool addIcon() const {
+    bool addIcon() {
+        if (iconAdded_) return true;
         auto info = data();
         info.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         info.uCallbackMessage = iconMessage;
         info.hIcon = icon_;
         tooltip(info);
-        if (!Shell_NotifyIconW(NIM_ADD, &info)) return false;
+        if (!Shell_NotifyIconW(NIM_ADD, &info)) {
+            trace(std::wstring(L"tray icon not added (") + hexCode(GetLastError()) + L")");
+            return false;
+        }
+        iconAdded_ = true;
         info.uVersion = NOTIFYICON_VERSION_4;
-        return Shell_NotifyIconW(NIM_SETVERSION, &info);
+        if (!Shell_NotifyIconW(NIM_SETVERSION, &info))
+            trace(std::wstring(L"tray icon version not set (") + hexCode(GetLastError()) + L")");
+        return true;
     }
 
-    void updateTooltip() const {
+    void updateTooltip() {
+        if (!iconAdded_) {
+            if (addIcon()) trace(L"tray icon added");
+            return;
+        }
         auto info = data();
         info.uFlags = NIF_TIP | NIF_SHOWTIP;
         tooltip(info);
@@ -229,6 +273,7 @@ private:
             current_ = {};
             error_ = L"Could not read DWM state.";
         }
+        if (!error_.empty()) trace(std::wstring(L"state unavailable: ") + error_);
         return error_.empty();
     }
 
@@ -259,6 +304,8 @@ private:
                         !error_.empty() ? error_.c_str() : L"Automatic retry paused");
         }
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(popup, MF_STRING | (overlayDisabled_ ? MF_CHECKED : 0),
+                    overlayCommand, L"Disable overlay planes (no flicker, more power)");
         AppendMenuW(popup, MF_STRING | (autostart_.enabled() ? MF_CHECKED : 0),
                     autostartCommand, L"Start with Windows");
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
@@ -271,7 +318,7 @@ private:
         if (command) PostMessageW(hwnd_, WM_COMMAND, command, 0);
     }
 
-    void startWork(Mode mode, bool changeDwm, bool automatic) {
+    void startWork(Mode mode, bool changeDwm, bool automatic, bool forceRestart = false) {
         if (busy_) return;
         const auto before = current_;
         busy_ = true;
@@ -279,7 +326,7 @@ private:
         workerError_.clear();
         if (changeDwm) updateTooltip();
         try {
-            worker_ = std::thread([this, mode, before, changeDwm, automatic] {
+            worker_ = std::thread([this, mode, before, changeDwm, automatic, forceRestart] {
                 result_ = before;
                 edgeResult_ = {};
                 edgeResultError_ = false;
@@ -288,9 +335,11 @@ private:
                     const Mode requested = mode != Mode::Srgb && detectHdr() != HdrState::Active
                                          ? Mode::Srgb : mode;
                     try {
-                        if (requested == Mode::Srgb) overlay_.restore();
+                        // The registry value only takes effect when DWM starts, so it has to
+                        // be written before the restart that set() performs.
+                        if (requested == Mode::Srgb || !overlayDisabled_) overlay_.restore();
                         else overlay_.ensureDisabled();
-                        result_ = patcher_.set(requested);
+                        result_ = patcher_.set(requested, forceRestart);
                     } catch (const Failure& error) {
                         workerError_ = errorText(error);
                         if (requested != Mode::Srgb) overlay_.restore();
@@ -316,11 +365,39 @@ private:
         }
     }
 
+    // The overlay setting is read when DWM starts, so changing it while the replaced
+    // shaders are live means restarting DWM as well. evaluate() notices the mismatch
+    // between the setting and the planes and performs that restart.
+    void toggleOverlay() {
+        overlayDisabled_ = !overlayDisabled_;
+        saveOverlayDisabled(overlayDisabled_);
+        failures_ = 0;
+        retryAfter_ = 0;
+        updateTooltip();
+        evaluate();
+    }
+
     void toggleAutostart() {
         const bool wanted = !autostart_.enabled();
-        if (!(wanted ? autostart_.enable() : autostart_.disable()))
+        if (!(wanted ? autostart_.enable() : autostart_.disable())) {
             MessageBoxW(nullptr, L"Windows did not accept the logon task.", title,
                         MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (!wanted) return;
+        wchar_t module[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, module, MAX_PATH) &&
+            fileIntegrityLevel(module) == SECURITY_MANDATORY_LOW_RID)
+            MessageBoxW(nullptr,
+                        L"Start with Windows is on, but this copy lives in a folder that carries a "
+                        L"low integrity label.\n\n"
+                        L"Windows applies that label to the login task, so the tray would start "
+                        L"without the rights it needs and would neither patch DWM nor show its "
+                        L"icon.\n\n"
+                        L"Move the program to an ordinary folder such as "
+                        L"C:\\Program Files\\Fuck-sRGB, run it there, and turn this option on "
+                        L"again.",
+                        title, MB_OK | MB_ICONWARNING);
     }
 
     void select(Mode mode) {
@@ -369,12 +446,25 @@ private:
         DestroyWindow(hwnd_);
     }
 
+    // DWM only reads the overlay setting when it starts, so the user's choice and the
+    // live planes can disagree until the next restart.
+    bool overlayPending() const {
+        const bool wanted = overlayDisabled_ && current_.mode != Mode::Srgb &&
+                            index(current_.mode) < selectableCount;
+        return wanted != overlay_.active();
+    }
+
     void evaluate() {
         if (exiting_ || busy_) return;
         if (currentDwm(patcher_.session) != current_.pid) { refresh(); updateTooltip(); }
         if (current_.mode == Mode::Srgb && overlay_.active()) overlay_.restore();
         if (index(current_.mode) >= selectableCount) {
             startWork(current_.mode, false, false);
+            return;
+        }
+        if (overlayPending()) {
+            if (failures_ >= automaticFailures || GetTickCount64() < retryAfter_) return;
+            startWork(current_.mode, true, true, true);
             return;
         }
         const Mode want = target();
@@ -387,6 +477,7 @@ private:
     }
 
     void tick() {
+        if (!iconAdded_) updateTooltip();
         refreshHdr();
         evaluate();
     }
@@ -448,6 +539,8 @@ private:
             const auto command = LOWORD(wp);
             if (command >= firstMode && command < firstMode + selectableCount)
                 select(static_cast<Mode>(command - firstMode));
+            else if (command == overlayCommand)
+                toggleOverlay();
             else if (command == autostartCommand)
                 toggleAutostart();
             else if (command == exitCommand)
@@ -468,12 +561,16 @@ private:
                     retryAfter_ = GetTickCount64() + successGuard;
                 }
                 failures_ = 0;
+                if (changed && index(current_.mode) < modeCount)
+                    trace(std::wstring(L"mode ") + modes[index(current_.mode)] + L" on DWM " +
+                          std::to_wstring(current_.pid));
                 updateTooltip();
             } else {
                 if (changed) ++failures_;
                 retryAfter_ = GetTickCount64() + settleRetry * 3;
                 refresh();
                 updateTooltip();
+                trace(std::wstring(L"change failed: ") + workerError_);
                 if (!changed || failures_ == 1) {
                     if (!changed) ; // Edge-only work failing stays silent
                     else MessageBoxW(nullptr, workerError_.c_str(), title, MB_OK | MB_ICONERROR);
@@ -513,15 +610,38 @@ private:
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    wchar_t module[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, module, MAX_PATH);
+    trace(std::wstring(L"start ") + module);
+    trace(tokenContext());
+    if (currentIntegrityLevel() == SECURITY_MANDATORY_LOW_RID) {
+        trace(L"low integrity start, the logon task cannot patch DWM");
+        MessageBoxW(nullptr,
+                    L"Fuck sRGB started with low integrity, so it cannot patch DWM or add its "
+                    L"tray icon.\n\n"
+                    L"Windows applies the integrity label of the executable file to a login task. "
+                    L"This copy lives in a folder that carries a low label, which is common for "
+                    L"folders managed by a sandbox.\n\n"
+                    L"Move the program to an ordinary folder such as "
+                    L"C:\\Program Files\\Fuck-sRGB, run it there, and turn Start with Windows on "
+                    L"again.",
+                    title, MB_OK | MB_ICONERROR);
+        return 1;
+    }
     try {
         Handle singleton(CreateMutexW(nullptr, FALSE, L"Local\\Codex.SdrGamma.Tray.1"));
         if (!singleton.value) fail(L"Create tray instance lock");
-        if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+        if (GetLastError() == ERROR_ALREADY_EXISTS) {
+            trace(L"already running");
+            return 0;
+        }
         Tray tray(instance);
         return tray.run(instance);
     } catch (const Failure& error) {
+        trace(std::wstring(L"failed: ") + error.operation + L" (" + hexCode(error.code) + L")");
         MessageBoxW(nullptr, errorText(error).c_str(), title, MB_OK | MB_ICONERROR);
     } catch (...) {
+        trace(L"failed: unexpected error");
         MessageBoxW(nullptr, L"Could not start the tray application.", title, MB_OK | MB_ICONERROR);
     }
     return 1;
