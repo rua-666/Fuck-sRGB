@@ -566,7 +566,13 @@ private:
 
     LRESULT onMessage(UINT message, WPARAM wp, LPARAM lp) {
         if (message == taskbarCreated_ && taskbarCreated_) {
-            addIcon();
+            // Explorer restarted and took the icon it hosted with it, while this process and
+            // its window kept running. The new taskbar broadcasts the registered message but
+            // has an empty icon table, so drop the stale flag before adding the icon again;
+            // the timer keeps retrying while a taskbar that is still starting refuses it.
+            iconAdded_ = false;
+            trace(L"taskbar restarted");
+            if (addIcon()) trace(L"tray icon added");
             return 0;
         }
         switch (message) {

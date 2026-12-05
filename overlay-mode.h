@@ -11,29 +11,52 @@
 class OverlayMode {
 public:
     static constexpr DWORD disabled = 5;
-    bool active() const noexcept { return written_; }
+
+    // Reads the live setting instead of a flag kept in this process: DWM only reads it
+    // when it starts, so the two can disagree until the restart happens.
+    bool active() const noexcept {
+        DWORD value = 0;
+        return read(HKEY_LOCAL_MACHINE, dwmKey, dwmValue, value) && value == disabled;
+    }
 
     void ensureDisabled() {
-        if (!written_ && !adopt()) {
-            DWORD value = 0;
-            had_ = read(HKEY_LOCAL_MACHINE, dwmKey, dwmValue, value);
-            previous_ = had_ ? value : 0;
-            written_ = true;
-            try {
-                write(HKEY_CURRENT_USER, backupKey, hadValue, had_ ? 1u : 0u);
-                if (had_) write(HKEY_CURRENT_USER, backupKey, previousValue, previous_);
-                write(HKEY_CURRENT_USER, backupKey, markerValue, 1);
-            } catch (...) {
-                // The backup only helps a crashed run; carry on without it.
+        if (!written_) {
+            bool had = false;
+            DWORD previous = 0;
+            // The first run that ever touched this setting owns the record. Re-reading
+            // the live value after a restore would see the disabling value written by
+            // this tool, record it as the original, and then put it back on exit, which
+            // left the overlay planes disabled for good.
+            if (!loadRecord(had, previous)) {
+                DWORD value = 0;
+                had = read(HKEY_LOCAL_MACHINE, dwmKey, dwmValue, value);
+                previous = had ? value : 0;
+                try {
+                    // Recorded before the live value is touched, so a crash here still
+                    // leaves the original restorable.
+                    saveRecord(had, previous);
+                } catch (...) {
+                    // The record only helps a crashed run; carry on without it.
+                }
             }
+            had_ = had;
+            previous_ = previous;
+            written_ = true;
         }
         DWORD value = 0;
         if (!read(HKEY_LOCAL_MACHINE, dwmKey, dwmValue, value) || value != disabled)
             write(HKEY_LOCAL_MACHINE, dwmKey, dwmValue, disabled);
+        try { write(HKEY_CURRENT_USER, backupKey, markerValue, 1); } catch (...) {}
     }
 
     void restore() noexcept {
-        if (!written_ && !adopt()) return;
+        if (!written_) {
+            bool had = false;
+            DWORD previous = 0;
+            if (!loadRecord(had, previous)) return;
+            had_ = had;
+            previous_ = previous;
+        }
         try {
             if (had_) write(HKEY_LOCAL_MACHINE, dwmKey, dwmValue, previous_);
             else remove(HKEY_LOCAL_MACHINE, dwmKey, dwmValue);
@@ -84,17 +107,19 @@ private:
         RegCloseKey(key);
     }
 
-    // Continues a run that left the overlay planes disabled, so the original value is
-    // still restorable instead of being lost with that process.
-    bool adopt() {
-        DWORD managed = 0;
-        if (!read(HKEY_CURRENT_USER, backupKey, markerValue, managed) || managed != 1) return false;
-        DWORD had = 0;
-        read(HKEY_CURRENT_USER, backupKey, hadValue, had);
-        had_ = had != 0;
-        previous_ = 0;
-        if (had_) read(HKEY_CURRENT_USER, backupKey, previousValue, previous_);
-        written_ = true;
+    // A record left by an earlier run outlives that run, so the original value stays
+    // restorable instead of being lost with the process that recorded it.
+    static bool loadRecord(bool& had, DWORD& previous) {
+        DWORD wasSet = 0;
+        if (!read(HKEY_CURRENT_USER, backupKey, hadValue, wasSet)) return false;
+        had = wasSet != 0;
+        previous = 0;
+        if (had) read(HKEY_CURRENT_USER, backupKey, previousValue, previous);
         return true;
+    }
+
+    static void saveRecord(bool had, DWORD previous) {
+        write(HKEY_CURRENT_USER, backupKey, hadValue, had ? 1u : 0u);
+        if (had) write(HKEY_CURRENT_USER, backupKey, previousValue, previous);
     }
 };
