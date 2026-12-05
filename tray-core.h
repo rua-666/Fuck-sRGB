@@ -332,7 +332,9 @@ struct Patcher {
         return {pid, stateOf(process, findModule(pid, dll), sha, plan)};
     }
 
-    Current set(Mode mode) const {
+    // A forced call re-creates DWM even when the shaders already match, which is the only
+    // way to make DWM pick up a changed overlay setting.
+    Current set(Mode mode, bool force = false) const {
         if (index(mode) >= selectableCount) fail(L"Invalid gamma mode", ERROR_INVALID_PARAMETER);
         Sha256 sha;
         const auto plan = shaderPlan(sha);
@@ -344,7 +346,7 @@ struct Patcher {
         verifyImage(process, exe);
         Mode current = stateOf(process, findModule(old, dll), sha, plan);
         if (current == Mode::Unknown) fail(L"DWM shaders do not match a supported gamma mode", ERROR_INVALID_DATA);
-        if (current == mode) return {old, mode};
+        if (current == mode && !force) return {old, mode};
 
         auto ntdll = GetModuleHandleW(L"ntdll.dll");
 #pragma warning(suppress: 4191)

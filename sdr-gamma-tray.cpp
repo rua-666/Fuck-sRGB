@@ -1,6 +1,7 @@
 #include "edge-gamma-core.h"
 #include "autostart.h"
 #include "integrity.h"
+#include "curtain.h"
 #include "overlay-mode.h"
 #include "trace.h"
 
@@ -23,6 +24,8 @@ constexpr UINT fastTimer = 2;
 constexpr UINT fastInterval = 40;
 constexpr unsigned fastSettled = 2;
 constexpr unsigned fastLimit = 50;
+constexpr UINT curtainTimer = 3;
+constexpr UINT curtainLimit = 10000;
 constexpr const wchar_t* modes[] = {
     L"Native", L"Gamma2.2", L"Gamma2.4", L"Linear"
 };
@@ -158,6 +161,7 @@ private:
     Mode desired_ = loadDesired();
     bool overlayDisabled_ = loadOverlayDisabled();
     OverlayMode overlay_;
+    Curtain curtain_;
     Autostart autostart_;
     HdrState fastPrev_ = HdrState::Unavailable;
     unsigned fastPolls_ = 0;
@@ -318,8 +322,37 @@ private:
         if (command) PostMessageW(hwnd_, WM_COMMAND, command, 0);
     }
 
+    // The DWM restart that makes new shaders take effect takes about a second, and the
+    // panel can already be lit when it starts. Covering that second keeps one display
+    // switch reading as one blank instead of two.
+    void showCurtain() {
+        if (exiting_) return;
+        if (!SetTimer(hwnd_, curtainTimer, curtainLimit, nullptr)) return;
+        if (curtain_.visible()) return;
+        curtain_.show();
+        trace(L"curtain shown");
+    }
+
+    void hideCurtain() {
+        KillTimer(hwnd_, curtainTimer);
+        if (!curtain_.visible()) return;
+        curtain_.hide();
+        trace(L"curtain hidden");
+    }
+
+    // A display change notification can arrive before the new HDR reading is readable, so
+    // the curtain is only raised here when a restart is sure to follow; otherwise the
+    // evaluation a few milliseconds later raises it.
+    void curtainForDisplayChange() {
+        if (current_.mode == Mode::Srgb && desired_ == Mode::Srgb && !overlayPending()) return;
+        const auto state = detectHdr();
+        if (state == HdrState::Unavailable || state == settled_) return;
+        showCurtain();
+    }
+
     void startWork(Mode mode, bool changeDwm, bool automatic, bool forceRestart = false) {
         if (busy_) return;
+        if (changeDwm) showCurtain();
         const auto before = current_;
         busy_ = true;
         switching_ = changeDwm;
@@ -361,6 +394,7 @@ private:
         } catch (...) {
             busy_ = switching_ = false;
             updateTooltip();
+            hideCurtain();
             if (changeDwm) MessageBoxW(nullptr, L"Could not start the gamma change.", title, MB_OK | MB_ICONERROR);
         }
     }
@@ -442,6 +476,7 @@ private:
             busy_ = switching_ = false;
         }
         exiting_ = true;
+        hideCurtain();
         revertForExit();
         DestroyWindow(hwnd_);
     }
@@ -455,6 +490,12 @@ private:
     }
 
     void evaluate() {
+        evaluateWork();
+        // Nothing was scheduled, so the curtain raised for this display change is not needed.
+        if (!busy_) hideCurtain();
+    }
+
+    void evaluateWork() {
         if (exiting_ || busy_) return;
         if (currentDwm(patcher_.session) != current_.pid) { refresh(); updateTooltip(); }
         if (current_.mode == Mode::Srgb && overlay_.active()) overlay_.restore();
@@ -550,6 +591,7 @@ private:
         case doneMessage: {
             if (!worker_.joinable()) return 0;
             worker_.join();
+            hideCurtain();
             const bool changed = switching_;
             busy_ = switching_ = false;
             edgeStatus_ = edgeResult_;
@@ -580,9 +622,11 @@ private:
         }
         case WM_TIMER:
             if (wp == fastTimer) fastStep();
+            else if (wp == curtainTimer) hideCurtain();
             else tick();
             return 0;
         case WM_DISPLAYCHANGE:
+            curtainForDisplayChange();
             beginSettle();
             return 0;
         case WM_QUERYENDSESSION:
@@ -596,6 +640,8 @@ private:
             return 0;
         case WM_DESTROY: {
             KillTimer(hwnd_, 1);
+            hideCurtain();
+            curtain_.destroy();
             revertForExit();
             auto info = data();
             Shell_NotifyIconW(NIM_DELETE, &info);

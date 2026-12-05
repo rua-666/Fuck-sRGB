@@ -20,7 +20,7 @@ Download the executable from GitHub Releases and run it. The program requests ad
 | **Linear** | Uses `x` directly. The conspicuous change in shadows makes it easy to identify content that goes through the patch. |
 | **Exit** | Restores the original Windows behavior and closes the tray. |
 
-The curve is only applied while at least one active display is in HDR mode. This allows mixed HDR and SDR desktop configurations, such as an HDR external monitor with an SDR laptop panel. The choice is stored per user, so it survives a restart; while every active display is in SDR the selection is kept but the native shaders stay in place, and it comes back when HDR returns. A mode change restarts DWM and can briefly blank the screen. Choosing **Native** or **Exit** restores the original shaders before the tray closes, and the tray skips that revert when Windows is shutting down.
+The curve is only applied while at least one active display is in HDR mode. This allows mixed HDR and SDR desktop configurations, such as an HDR external monitor with an SDR laptop panel. The choice is stored per user, so it survives a restart; while every active display is in SDR the selection is kept but the native shaders stay in place, and it comes back when HDR returns. A mode change restarts DWM and can briefly blank the screen. Because the panel lights up before DWM reports an HDR switch, the tray covers the screen with a black topmost window for the length of the restart; without that cover one display switch reads as two separate blanks. Choosing **Native** or **Exit** restores the original shaders before the tray closes, and the tray skips that revert when Windows is shutting down.
 
 Overlay planes stay in use unless **Disable overlay planes** is checked. Windows promotes eligible windows to hardware overlay planes to save power and memory bandwidth; a promoted window bypasses the patched shader, so with the item unchecked such a window keeps the native sRGB curve and flashes when focus moves between it and a composed window. The item is off by default, so the overlay planes, the lower power draw and that focus flash come together. Changing the item while a non-native mode is applied restarts DWM once, because DWM reads the setting when it starts. The choice is stored per user as `DisableOverlay`.
 
@@ -61,7 +61,7 @@ Use an x64 MSVC developer command prompt with a recent Windows SDK. Run these co
 
 ```bat
 rc /nologo sdr-gamma.rc
-cl /nologo /std:c++17 /W4 /O2 /utf-8 /EHsc /MT /Fe:Fuck-sRGB-1.3.3.exe sdr-gamma-tray.cpp sdr-gamma.res /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" bcrypt.lib advapi32.lib user32.lib shell32.lib gdi32.lib taskschd.lib ole32.lib oleaut32.lib
+cl /nologo /std:c++17 /W4 /O2 /utf-8 /EHsc /MT /Fe:Fuck-sRGB-1.3.4.exe sdr-gamma-tray.cpp sdr-gamma.res /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" bcrypt.lib advapi32.lib user32.lib shell32.lib gdi32.lib taskschd.lib ole32.lib oleaut32.lib
 ```
 
 The headers `tray-patch-plan.h` and `edge-gamma-plan.h` supply the DWM shader signatures and Edge patch data. The resource script embeds the icon, version metadata and upstream browser patch license notice.
