@@ -6,6 +6,7 @@
 #include "trace.h"
 
 constexpr wchar_t title[] = L"Fuck sRGB";
+constexpr wchar_t versionText[] = L"Fuck sRGB 1.3.6";
 constexpr wchar_t windowClass[] = L"Codex.SdrGamma.Tray.1";
 constexpr UINT trayId = 1;
 constexpr UINT iconMessage = WM_APP + 1;
@@ -293,6 +294,8 @@ private:
         if (usable && currentDwm(patcher_.session) != current_.pid) { refresh(); updateTooltip(); }
         HMENU popup = CreatePopupMenu();
         if (!popup) return;
+        AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, versionText);
+        AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
         UINT flags = MF_STRING;
         if (!usable) flags |= MF_GRAYED;
         for (UINT i = 0; i < selectableCount; ++i) AppendMenuW(popup, flags, firstMode + i, modes[i]);
