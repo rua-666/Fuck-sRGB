@@ -128,7 +128,7 @@ private:
         if (FAILED(definition->get_Settings(settings.out()))) return false;
         settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
         settings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
-        settings->put_StartWhenAvailable(VARIANT_FALSE);
+        settings->put_StartWhenAvailable(VARIANT_TRUE);
         settings->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW);
         settings->put_ExecutionTimeLimit(Bstr(L"PT0S"));
         settings->put_Enabled(VARIANT_TRUE);
@@ -143,6 +143,16 @@ private:
         if (FAILED(definition->get_Triggers(triggers.out()))) return false;
         if (FAILED(triggers->Create(TASK_TRIGGER_LOGON, trigger.out()))) return false;
         trigger->put_Enabled(VARIANT_TRUE);
+        Com<ILogonTrigger> logon;
+        if (SUCCEEDED(trigger->QueryInterface(IID_ILogonTrigger, reinterpret_cast<void**>(logon.out())))) {
+            wchar_t domain[256]{}, user[256]{};
+            GetEnvironmentVariableW(L"USERDOMAIN", domain, ARRAYSIZE(domain));
+            GetEnvironmentVariableW(L"USERNAME", user, ARRAYSIZE(user));
+            const std::wstring fullUser = (domain[0] && user[0])
+                ? (std::wstring(domain) + L"\\" + user)
+                : std::wstring(user);
+            if (!fullUser.empty()) logon->put_UserId(Bstr(fullUser.c_str()));
+        }
 
         Com<IActionCollection> actions;
         Com<IAction> action;
@@ -153,6 +163,12 @@ private:
             return false;
         Bstr command(exe.c_str());
         if (!command.value || FAILED(exec->put_Path(command))) return false;
+        const auto slash = exe.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) {
+            const std::wstring dir = exe.substr(0, slash);
+            Bstr workDir(dir.c_str());
+            if (workDir.value) exec->put_WorkingDirectory(workDir);
+        }
 
         Com<IRegisteredTask> task;
         Bstr name(taskName);
